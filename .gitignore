@@ -1,0 +1,10 @@
+# Real harvests, caches and personal inputs never belong in this repository.
+cache.json.gz
+harvest_summary.json
+/out*/
+/agu-scout-*/
+/profile.json
+/busy.json
+__pycache__/
+*.pyc
+.DS_Store

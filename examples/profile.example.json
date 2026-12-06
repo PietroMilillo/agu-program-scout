@@ -1,0 +1,16 @@
+{
+  "search_terms": ["InSAR", "land subsidence", "persistent scatterer", "NISAR", "Sentinel-1", "atmospheric phase screen", "volcano deformation"],
+  "watch_names": ["Kim Placeholder", "Jo Sampleton"],
+  "flags": {
+    "InSAR": "InSAR|interferometric synthetic aperture",
+    "subsidence": "subsidence|groundwater (withdrawal|depletion)",
+    "persistent-scatterers": "persistent scatter|distributed scatter|PSInSAR|SBAS",
+    "NISAR": "NISAR",
+    "Sentinel-1": "Sentinel-1"
+  },
+  "keep_flags": ["InSAR", "subsidence", "persistent-scatterers", "NISAR", "Sentinel-1"],
+  "exclude_patterns": ["^Abstract Withdrawn"],
+  "full_sessions": [],
+  "plan_sessions": [],
+  "expand_sessions_matching": true
+}
