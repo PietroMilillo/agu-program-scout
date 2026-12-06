@@ -45,18 +45,23 @@ An empty search term with `ModelType=Session` and a `Day` returns every session 
 - **Mojibake.** Some text has a stray `Â` before a curly quote or a non-breaking space, and some has `â€™` for an apostrophe. `clean()` repairs both and strips HTML.
 - **Inline tags.** `CO<sub>2</sub>` must become `CO2`, so inline tags are removed without a space and block tags with one.
 - **Two-pass bug.** A loop variable reused between a keyword pass and a session pass dropped titles and abstracts. The harvester keeps one record per talk and reads title and abstract from it.
-- **Volume.** A six-term, three-day run made about 5,200 requests in four minutes with 8 workers. Most of them are `Role/{id}` lookups. The cache (`cache.json.gz`) makes a rerun take seconds. It is keyed by the program URL.
+- **Volume.** Early runs used 8 parallel workers with no delay: about 5,200 requests in four minutes for a six-term, three-day run. That is not the pace the skill uses now. The harvester now fetches one slot record per distinct slot (about 230 instead of 840), Role records only for matching talks without numbered affiliations and for the sessions in the plan, and spaces requests at least one second apart. A cold run of the example profile needs about 1,200 requests: 54 search pages, 189 talk records, 228 slot records and 738 person records. The cache (`cache.json.gz`) makes a rerun take seconds. It is keyed by the program URL.
 - **Withdrawn and break rows.** Titles that start with "Abstract Withdrawn" and rows with `GoodType` Break are dropped.
+
+## robots.txt (AGU26 host, read on 5 December 2026)
+
+`https://studio.m-anage.com/robots.txt` has three parts. A long list of named AI and SEO crawlers gets `Disallow: /`. Every other client, search engines included, gets `Crawl-delay: 2` and a list of disallowed paths that includes `/*/meetingapi.cgi` (the JSON API this skill reads) and `/*/meetingapp.cgi/Search`. The meeting pages themselves, such as `meetingapp.cgi/Session/{id}`, are not disallowed. This skill's client name (`agu-program-scout`) is in none of the named groups, so the `*` group applies, and it disallows the API. `harvest.py` therefore stops on AGU26 unless it is run with `--ignore-robots`. robots.txt is a request from the site operator, not a license or a contract; the meeting's terms of use are a separate document that nobody has reviewed for this tool. Check both before you run it, and read them again before each meeting, because the file changes.
 
 ## Output columns
 
 `talks.csv`: `paper_number, title, abstract, format, date, weekday, start, end, timezone, venue, area, room, poster_board, session_number, session_title, program, presenting_author, authors_with_institutions, author_names, institutions, n_authors, author_parse, keywords, flags, flag_<name>..., watch_person, source, in_plan, url`.
 
 - `source` is `search` (a term matched), `full-session` (the session is in `full_sessions`) or `session-match` (the session title or description matched a keep flag and the session has at most `--expand-max-talks` talks). Rows from `session-match` often match nothing themselves; their `flags` column is empty.
-- `author_parse` is `numbered`, `roles`, `heuristic` or `raw`. Treat `raw` as unparsed.
+- `author_parse` is `numbered`, `roles`, `heuristic` or `raw`. `roles` rows come from Role records; they are fetched only for talks that match a flag or a watched name, or sit in a full or plan session. A `heuristic` row can list only some of the authors, because the program's listing for a single-institution talk may show a subset. Treat `raw` as unparsed.
+- `conveners_source` is `roles` (Role records, with labels such as Primary Convener), `program-listing` (the program's numbered listing, split per person) or `program-listing-unsplit` (the listing text as published, not split). Sessions in `--plan-sessions` get `roles`.
 - `timezone` is a label you passed with `--tz`. No time is converted.
 - `venue` is the slot's `Property_Name`, `room` is `Property_Name` plus `Room_Name`, and `area` is a wing or zone word read from the room name (the trailing word of "2000 - West", the leading word of "South - Poster Hall (Hall ABC)"). `area` is a naming heuristic checked against the 44 AGU26 room names seen in one run; it is empty for names such as "Hall F - Innovation Stage". The program holds no coordinates or distances.
 
-`sessions.csv`: `session_number, title, type, date, weekday, start, end, timezone, venue, area, room, conveners_with_institutions, description, program, n_talks_in_csv, n_talks_total, flags_in_title_or_description, in_plan, url`.
+`sessions.csv`: `session_number, title, type, date, weekday, start, end, timezone, venue, area, room, conveners_with_institutions, conveners_source, description, program, n_talks_in_csv, n_talks_total, flags_in_title_or_description, in_plan, url`.
 
 `harvest_summary.json` records the terms, counts per stage, parse methods, failed requests and the run time.

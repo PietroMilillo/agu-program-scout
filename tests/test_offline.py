@@ -238,5 +238,136 @@ class TermTests(unittest.TestCase):
         self.assertIn("InSAR", [a for a, _ in acronyms])
 
 
+class RobotsTests(unittest.TestCase):
+    def decide(self, text, path="/agu/x/meetingapi.cgi/Search/0"):
+        return harvest.robots_decision(text, "agu-program-scout", path)
+
+    def test_wildcard_disallow_and_crawl_delay(self):
+        allowed, delay, rule = self.decide("User-agent: *\nCrawl-delay: 2\nDisallow: /*/meetingapi.cgi\n")
+        self.assertFalse(allowed)
+        self.assertEqual(delay, 2.0)
+        self.assertEqual(rule, "disallow: /*/meetingapi.cgi")
+
+    def test_other_paths_stay_allowed(self):
+        self.assertTrue(self.decide("User-agent: *\nDisallow: /*/meetingapi.cgi\n", "/agu/x/meetingapp.cgi/Session/1")[0])
+
+    def test_longest_match_wins_and_allow_beats_disallow(self):
+        txt = "User-agent: *\nDisallow: /agu/\nAllow: /agu/x/meetingapi.cgi\n"
+        self.assertTrue(self.decide(txt)[0])
+
+    def test_named_group_beats_star_group(self):
+        txt = "User-agent: agu-program-scout\nDisallow: /\n\nUser-agent: *\nDisallow:\n"
+        self.assertFalse(self.decide(txt)[0])
+        txt = "User-agent: SomeOtherBot\nDisallow: /\n\nUser-agent: *\nDisallow:\n"
+        self.assertTrue(self.decide(txt)[0])
+
+    def test_no_robots_means_allowed(self):
+        self.assertEqual(self.decide(""), (True, None, ""))
+
+
+class PoliteClientTests(unittest.TestCase):
+    """The client against a local server: spacing, user agent, robots.txt, and stop rules."""
+
+    @classmethod
+    def setUpClass(cls):
+        import http.server
+        import threading
+        cls.log, cls.robots = [], ""
+        outer = cls
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.log.append((__import__("time").monotonic(), self.path, self.headers.get("User-Agent", "")))
+                if self.path == "/robots.txt":
+                    return self.reply(200, outer.robots.encode(), "text/plain")
+                if self.path.endswith("/Forbidden"):
+                    return self.reply(403, b"no")
+                if self.path.endswith("/Limited"):
+                    return self.reply(429, b"slow down")
+                return self.reply(200, b'{"total": 1, "id": "1"}', "application/json")
+
+            def reply(self, code, body, ctype="text/plain"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        cls.base = "http://127.0.0.1:%d/prog/" % cls.server.server_port
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        type(self).log.clear()
+        type(self).robots = ""
+
+    def api_hits(self):
+        return [x for x in self.log if x[1] != "/robots.txt"]
+
+    def test_requests_are_spaced_and_identified(self):
+        api = harvest.Api(self.base, None, delay=0.2)
+        for i in range(4):
+            api.get("Paper/%d" % i)
+        times = [x[0] for x in self.api_hits()]
+        self.assertEqual(len(times), 4)
+        self.assertTrue(all(b - a >= 0.18 for a, b in zip(times, times[1:])), [b - a for a, b in zip(times, times[1:])])
+        self.assertTrue(all(x[2].startswith("agu-program-scout/") for x in self.log))
+
+    def test_default_is_one_request_at_a_time_with_a_one_second_delay(self):
+        api = harvest.Api(self.base, None)
+        self.assertEqual((api.workers, api.delay), (1, 1.0))
+
+    def test_cached_paths_cost_nothing(self):
+        api = harvest.Api(self.base, None, delay=0.0)
+        api.data["Paper/9"] = {"id": "9"}
+        self.assertEqual(api.get("Paper/9"), {"id": "9"})
+        self.assertEqual(self.log, [])
+
+    def test_robots_disallow_stops_before_any_api_request(self):
+        type(self).robots = "User-agent: *\nDisallow: /*/meetingapi.cgi\n"
+        api = harvest.Api(self.base, None, delay=0.0)
+        with self.assertRaises(harvest.Blocked) as cm:
+            api.get("Search/0?x=1")
+        self.assertIn("--ignore-robots", str(cm.exception))
+        self.assertEqual(self.api_hits(), [])
+
+    def test_override_goes_ahead_and_keeps_the_crawl_delay(self):
+        type(self).robots = "User-agent: *\nCrawl-delay: 0.25\nDisallow: /*/meetingapi.cgi\n"
+        api = harvest.Api(self.base, None, delay=0.0, ignore_robots=True)
+        api.get("Paper/1")
+        api.get("Paper/2")
+        times = [x[0] for x in self.api_hits()]
+        self.assertEqual(len(times), 2)
+        self.assertGreaterEqual(times[1] - times[0], 0.22)
+        self.assertTrue(api.robots["overridden"])
+        self.assertEqual(api.eff_delay, 0.25)
+
+    def test_empty_robots_txt_allows_the_api(self):
+        api = harvest.Api(self.base, None, delay=0.0)
+        type(self).robots = ""
+        api.get("Paper/1")
+        self.assertTrue(api.robots["api_allowed"])
+
+    def test_403_is_final_and_not_retried(self):
+        api = harvest.Api(self.base, None, delay=0.0, pause=0.001)
+        with self.assertRaises(harvest.Blocked):
+            api.get("Forbidden")
+        self.assertEqual(len(self.api_hits()), 1)
+
+    def test_repeated_429_stops_the_run(self):
+        api = harvest.Api(self.base, None, delay=0.0, pause=0.001)
+        with self.assertRaises(harvest.Blocked):
+            api.get("Limited")
+        self.assertEqual(len(self.api_hits()), 4)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

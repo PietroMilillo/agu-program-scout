@@ -8,8 +8,15 @@ Read-only. Standard library only. Run it isolated:
 
 Outputs in --out: talks.csv, sessions.csv, harvest_summary.json, cache.json.gz (re-runs are fast).
 Tested against AGU26 only. See references/api-notes.md for the API facts this relies on.
+
+Politeness, on by default: one request at a time, at least --delay seconds (default 1.0) between requests, a
+descriptive User-Agent, a cache so nothing is fetched twice, and a check of the host's robots.txt before the first
+request to the API. A Crawl-delay in robots.txt raises the delay. If robots.txt disallows the API path for this
+client, the run stops unless --ignore-robots is given. Only the user makes that call, after reading the meeting's
+terms of use. HTTP 401, 403 or repeated 429/503 answers stop the run; a block is final for that run.
 """
 import argparse
+import collections
 import csv
 import gzip
 import html
@@ -17,7 +24,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -31,8 +40,70 @@ UA = "agu-program-scout/%s (read-only client for public program data)" % VERSION
 # ----------------------------------------------------------------------------------------------
 
 
+class Blocked(Exception):
+    """robots.txt or the server says stop. The run ends; nothing retries by another route."""
+
+
+UA_TOKEN = "agu-program-scout"
+
+
+def parse_robots(text):
+    """Group the lines of a robots.txt into [{'agents': [...], 'rules': [(allow|disallow, pattern)], 'delay': float}]."""
+    groups, cur, collecting = [], None, False
+    for raw in (text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if ":" not in line:
+            continue
+        k, v = [x.strip() for x in line.split(":", 1)]
+        k = k.lower()
+        if k == "user-agent":
+            if cur is None or not collecting:
+                cur = {"agents": [], "rules": [], "delay": None}
+                groups.append(cur)
+            cur["agents"].append(v.lower())
+            collecting = True
+        elif cur is not None:
+            collecting = False
+            if k in ("allow", "disallow"):
+                cur["rules"].append((k, v))
+            elif k == "crawl-delay":
+                try:
+                    cur["delay"] = float(v)
+                except ValueError:
+                    pass
+    return groups
+
+
+def robots_decision(text, token, path):
+    """-> (allowed, crawl_delay, matching_rule). Longest matching pattern wins; * and a trailing $ are honoured.
+
+    The group that names this client wins; otherwise the * group applies; with neither, everything is allowed."""
+    groups = parse_robots(text)
+    token = token.lower()
+    group = next((g for g in groups if any(a != "*" and a in token for a in g["agents"])), None)
+    if group is None:
+        group = next((g for g in groups if "*" in g["agents"]), None)
+    if group is None:
+        return True, None, ""
+    best, verdict = -1, True
+    for kind, pat in group["rules"]:
+        if not pat:
+            continue
+        rx = re.escape(pat.rstrip("$")).replace(r"\*", ".*") + ("$" if pat.endswith("$") else "")
+        if re.match(rx, path) and len(pat) > best:
+            best, verdict = len(pat), kind == "allow"
+        elif re.match(rx, path) and len(pat) == best and kind == "allow":
+            verdict = True
+    rule = "" if best < 0 else next(k + ": " + p for k, p in group["rules"] if len(p) == best)
+    return verdict, group["delay"], rule
+
+
+def kind_of(path):
+    return path.split("?")[0].split("/")[0]
+
+
 class Api:
-    def __init__(self, base_url, cache_path, refresh=False, workers=8):
+    def __init__(self, base_url, cache_path, refresh=False, workers=1, delay=1.0, ignore_robots=False, pause=1.0):
         base = base_url.strip()
         base = re.sub(r"meeting(app|api)\.cgi.*$", "", base).rstrip("/") + "/"
         self.root = base
@@ -40,9 +111,19 @@ class Api:
         self.app = base + "meetingapp.cgi/"
         self.cache_path = cache_path
         self.workers = workers
+        self.delay = delay
+        self.eff_delay = delay
+        self.ignore_robots = ignore_robots
+        self.pause = pause  # scales retry waits; tests set it small
         self.data = {}
         self.failed = []
         self.requests = 0
+        self.touched = set()  # every path this run needed, cached or not: the cost of a cold run
+        self.net_by_kind = collections.Counter()
+        self.robots = {"checked": False}
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self._robots_lock = threading.Lock()
         if cache_path and os.path.exists(cache_path) and not refresh:
             try:
                 with gzip.open(cache_path, "rt", encoding="utf-8") as f:
@@ -52,24 +133,107 @@ class Api:
             except Exception as e:  # a bad cache is not fatal
                 print("cache ignored:", e, file=sys.stderr)
 
+    # -- pacing -------------------------------------------------------------------------------
+    def _pace(self):
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next)
+            self._next = start + self.eff_delay
+        if start > now:
+            time.sleep(start - now)
+
+    def _fetch(self, url, tries=4, accept="application/json"):
+        """GET with pacing, retries and stop rules. Returns the body bytes; raises Blocked or the last error."""
+        last = None
+        for i in range(tries):
+            self._pace()
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return r.read()
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    raise Blocked("HTTP %d from %s. The server refuses this client; stopping." % (e.code, urllib.parse.urlsplit(url).netloc))
+                if e.code in (429, 503):
+                    ra = e.headers.get("Retry-After", "") if e.headers else ""
+                    wait = min(int(ra), 300) if ra.isdigit() else 30 * (i + 1) * self.pause
+                    if i == tries - 1:
+                        raise Blocked("The server answered HTTP %d %d times and asked us to slow down; stopping." % (e.code, tries))
+                    time.sleep(wait)
+                    last = e
+                    continue
+                if e.code in (404, 410):
+                    raise
+                last = e
+            except Exception as e:  # noqa: BLE001
+                last = e
+            if i < tries - 1:
+                time.sleep(1.5 * (i + 1) * self.pause)
+        raise last
+
+    def ensure_robots(self):
+        """Read robots.txt once, before the first network request to the API."""
+        if self.robots["checked"]:
+            return
+        with self._robots_lock:
+            if self.robots["checked"]:
+                return
+            parts = urllib.parse.urlsplit(self.root)
+            info = {"checked": True, "url": "%s://%s/robots.txt" % (parts.scheme, parts.netloc)}
+            text = None
+            try:
+                text = self._fetch(info["url"], tries=2, accept="text/plain").decode("utf-8", "replace")
+            except Blocked:
+                raise
+            except urllib.error.HTTPError as e:
+                info["status"] = "HTTP %d" % e.code  # 404 means no rules
+            except Exception as e:  # noqa: BLE001
+                info["status"] = "unreadable: %s" % str(e)[:80]
+            api_path = urllib.parse.urlsplit(self.api).path + "Search/0"
+            allowed, crawl, rule = robots_decision(text, UA_TOKEN, api_path)
+            info.update({"api_path_checked": api_path, "api_allowed": allowed, "crawl_delay": crawl,
+                         "matching_rule": rule, "overridden": False})
+            if crawl and crawl > self.eff_delay:
+                self.eff_delay = crawl
+            self.robots.update(info)
+            if not allowed:
+                if not self.ignore_robots:
+                    raise Blocked(
+                        "robots.txt at %s disallows the API path %s for this client (rule '%s'). Stopping. Read the "
+                        "meeting's terms of use; if the user decides to go ahead, rerun with --ignore-robots."
+                        % (info["url"], api_path, rule))
+                self.robots["overridden"] = True
+                print("NOTE: robots.txt disallows %s (rule '%s'); continuing because --ignore-robots was given."
+                      % (api_path, rule), file=sys.stderr)
+
+    # -- requests -----------------------------------------------------------------------------
     def get(self, path, tries=4):
+        self.touched.add(path)
         if path in self.data:
             return self.data[path]
-        url = self.api + path
-        for i in range(tries):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    j = prune(json.loads(r.read().decode("utf-8")))
-                self.requests += 1
-                self.data[path] = j
-                return j
-            except Exception as e:  # noqa: BLE001
-                if i == tries - 1:
-                    self.failed.append({"path": path[:120], "error": str(e)[:120]})
-                    print("FAILED", path[:90], e, file=sys.stderr)
-                    return None
-                time.sleep(1.5 * (i + 1))
+        self.ensure_robots()
+        try:
+            body = self._fetch(self.api + path, tries)
+            j = prune(json.loads(body.decode("utf-8")))
+        except Blocked:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.failed.append({"path": path[:120], "error": str(e)[:120]})
+            print("FAILED", path[:90], e, file=sys.stderr)
+            return None
+        self.requests += 1
+        self.net_by_kind[kind_of(path)] += 1
+        self.data[path] = j
+        return j
+
+    def todo(self, paths):
+        return sum(1 for p in set(paths) if p not in self.data)
+
+    def announce(self, what, paths):
+        n = self.todo(paths)
+        if n:
+            print("fetching %d %s, about %.0f min at %.1f s apart" % (n, what, n * self.eff_delay / 60, self.eff_delay),
+                  file=sys.stderr)
 
     def search(self, term, day, kind, page, size=100, sort="Relevance"):
         q = {"sort": sort, "size": size, "page": page, "ModelType": kind, "Day": "Day/" + day}
@@ -78,6 +242,8 @@ class Api:
         return self.get("Search/0?" + urllib.parse.urlencode(q))
 
     def map(self, fn, items):
+        if self.workers <= 1:
+            return [fn(x) for x in items]
         with ThreadPoolExecutor(self.workers) as ex:
             return list(ex.map(fn, items))
 
@@ -325,7 +491,14 @@ def main(argv=None):
     ap.add_argument("--expand-max-talks", type=int, default=12, help="Pull every talk of a session whose title or "
                     "description matches a keep flag when it has at most this many talks (0 turns it off)")
     ap.add_argument("--plan-sessions", nargs="*", default=[], help="Session numbers in your plan; sets in_plan=1")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--delay", type=float, default=1.0, help="seconds between requests to the server (default 1.0; "
+                    "a larger Crawl-delay in robots.txt wins)")
+    ap.add_argument("--workers", type=int, default=1, help="parallel connections (default 1; the delay still applies "
+                    "to the combined stream)")
+    ap.add_argument("--ignore-robots", action="store_true", help="continue although robots.txt disallows the API path. "
+                    "Use only after the user has read the meeting's terms of use and said yes")
+    ap.add_argument("--convener-roles", choices=("plan", "all", "none"), default="plan", help="fetch Role records "
+                    "(Primary Convener, Chair) for the sessions in --plan-sessions (default), all shown sessions, or none")
     ap.add_argument("--probe", action="store_true", help="Count sessions per day and stop (checks URL and days)")
     a = ap.parse_args(argv)
 
@@ -337,22 +510,37 @@ def main(argv=None):
     prof = load_profile(a.profile, a.terms)
     prof["plan_sessions"] |= set(a.plan_sessions)
     os.makedirs(a.out, exist_ok=True)
-    api = Api(a.base_url, a.cache or os.path.join(a.out, "cache.json.gz"), a.refresh, a.workers)
+    api = Api(a.base_url, a.cache or os.path.join(a.out, "cache.json.gz"), a.refresh, a.workers, a.delay,
+              a.ignore_robots)
     days = list(a.days)
     summary = {"tool": "agu-program-scout harvest.py " + VERSION, "base_url": api.root, "days": days,
                "timezone_label": a.tz, "search_terms": prof["terms"], "watch_names_count": len(prof["watch"]),
                "keep_flags": prof["keep_flags"], "max_pages": a.max_pages,
                "run_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    t0, rc = time.monotonic(), 0
     try:
         run(a, api, prof, days, summary)
+    except Blocked as e:
+        summary["stopped"] = str(e)
+        print("STOPPED:", e, file=sys.stderr)
+        rc = 3
     finally:
         summary["failed_requests"] = api.failed
         summary["network_requests_this_run"] = api.requests
+        summary["network_requests_by_kind"] = dict(api.net_by_kind)
+        summary["requests_needed_for_a_cold_run"] = len(api.touched)
+        summary["requests_needed_by_kind"] = dict(collections.Counter(kind_of(p) for p in api.touched))
+        summary["delay_seconds"] = {"asked": api.delay, "effective": api.eff_delay, "workers": api.workers}
+        summary["cold_run_minutes_at_effective_delay"] = round(len(api.touched) * api.eff_delay / 60, 1)
+        summary["robots_txt"] = api.robots
+        summary["elapsed_seconds"] = round(time.monotonic() - t0, 1)
         with open(os.path.join(a.out, "harvest_summary.json"), "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=1, ensure_ascii=False)
         api.save()
     if api.failed:
         print("WARNING: %d requests failed; see harvest_summary.json" % len(api.failed), file=sys.stderr)
+    if rc:
+        sys.exit(rc)
 
 
 def run(a, api, prof, days, summary):
@@ -435,6 +623,7 @@ def run(a, api, prof, days, summary):
             if pid not in papers:
                 need.append(pid)
     need = sorted(set(need))
+    api.announce("talk records", ["Paper/" + x for x in need])
     for pid, j in zip(need, api.map(lambda x: api.get("Paper/" + x), need)):
         if j:
             papers[pid] = j
@@ -444,6 +633,7 @@ def run(a, api, prof, days, summary):
 
     # 4. full records where a hit came without an abstract
     thin = [pid for pid, p in papers.items() if not (p.get("Abstract") or "").strip() and not is_withdrawn(p)]
+    api.announce("talk records with a missing abstract", ["Paper/" + x for x in thin])
     for pid, j in zip(thin, api.map(lambda x: api.get("Paper/" + x), thin)):
         if j:
             papers[pid] = j
@@ -483,13 +673,21 @@ def run(a, api, prof, days, summary):
         n = h.get("FinalNumber", "")
         if n in prof["full_sessions"] or n in prof["plan_sessions"] or any(r.search(match_text(h)) for r in keep_res):
             shown_sessions.add(sid)
+    # Role records cost one request each. Fetch them only where they change the answer: authors of talks that
+    # matched (or are in a full or plan session) when the program's own listing carries no numbered affiliations,
+    # and conveners of the sessions in the plan. Other rows keep the program's own listing, which can show only
+    # some of the authors (author_parse says which).
     role_ids = set()
     for s in selected:
-        if s["method"] != "numbered":
+        wanted = any(s["fl"].values()) or s["watch"] or s["snum"] in prof["full_sessions"] | prof["plan_sessions"]
+        if s["method"] != "numbered" and wanted:
             role_ids |= set(ids(s["p"].get("ChildList_Role")))
     for sid in shown_sessions:
-        role_ids |= set(ids(sessions[sid].get("ChildList_Role")))
+        n = sessions[sid].get("FinalNumber", "")
+        if a.convener_roles == "all" or (a.convener_roles == "plan" and n in prof["plan_sessions"]):
+            role_ids |= set(ids(sessions[sid].get("ChildList_Role")))
     role_ids = sorted(role_ids)
+    api.announce("person records", ["Role/" + x for x in role_ids])
     roles = {}
     for rid, j in zip(role_ids, api.map(lambda x: api.get("Role/" + x), role_ids)):
         if j:
@@ -512,11 +710,8 @@ def run(a, api, prof, days, summary):
     # 7. rooms
     room_cache = {}
 
-    def place_for(rec):
-        """-> (venue, area, room) from the SlotData record. venue is Property_Name, room is the combined label."""
-        slot = (rec.get("ParentList_SlotData") or [""])[0]
-        if not slot:
-            return "", "", ""
+    def load_slot(slot):
+        """Fill room_cache for a slot id. Many records share one slot id, so one request serves all of them."""
         key = slot.split("_Slot")[-1]
         if key not in room_cache:
             sd = api.get(slot) or {}
@@ -524,12 +719,19 @@ def run(a, api, prof, days, summary):
             room_cache[key] = (venue, area_of(rn), (venue + " " + rn).strip())
         return room_cache[key]
 
+    def place_for(rec):
+        """-> (venue, area, room) from the SlotData record. venue is Property_Name, room is the combined label."""
+        slot = (rec.get("ParentList_SlotData") or [""])[0]
+        return load_slot(slot) if slot else ("", "", "")
+
     def room_for(rec):
         return place_for(rec)[2]
 
     slots = sorted(({(s["p"].get("ParentList_SlotData") or [""])[0] for s in selected} |
                     {(sessions[sid].get("ParentList_SlotData") or [""])[0] for sid in shown_sessions}) - {""})
-    api.map(api.get, slots)  # warm the cache in parallel
+    one_per_slot = {x.split("_Slot")[-1]: x for x in slots}
+    api.announce("room records", list(one_per_slot.values()))
+    api.map(load_slot, list(one_per_slot.values()))
 
     # 8. talk rows
     flag_names = list(prof["flags"])
@@ -594,16 +796,20 @@ def run(a, api, prof, days, summary):
                 conv.append((role_priority(x), clean(x["Person_FirstName"] + " " + x["Person_LastName"]),
                              clean(x["Role_FormattedName"]), role_affiliation(x)))
         conv.sort(key=lambda t: t[0])
+        csource = "roles" if conv else "program-listing"
         if conv:
             conveners = "; ".join("%s (%s)%s" % (n, rf, " [%s]" % af if af else "") for _p, n, rf, af in conv)
         else:
-            _pres, auth, raw, _m = parse_people(h.get("TopDisplay"))
-            conveners = "; ".join(n + (" [" + " | ".join(af) + "]" if af else "") for n, af in auth) or raw
+            _pres, auth, raw, m = parse_people(h.get("TopDisplay"))
+            if m == "numbered":
+                conveners = "; ".join(n + (" [" + " | ".join(af) + "]" if af else "") for n, af in auth)
+            else:  # the listing has no numbered affiliations: keep the text as the program gives it, unsplit
+                conveners, csource = raw, "program-listing-unsplit"
         srows.append({
             "session_number": snum, "title": clean(h.get("Title")), "type": h.get("GoodType", ""),
             "date": day, "weekday": wd, "start": st, "end": en, "timezone": a.tz,
             "venue": place_for(h)[0], "area": place_for(h)[1], "room": room_for(h),
-            "conveners_with_institutions": conveners, "description": desc,
+            "conveners_with_institutions": conveners, "conveners_source": csource, "description": desc,
             "program": clean(h.get("ProgramTitle", "")),
             "n_talks_in_csv": talks_by_session.get(snum, 0), "n_talks_total": len(h.get("ChildList_Paper", [])),
             "flags_in_title_or_description": "; ".join(sflags),

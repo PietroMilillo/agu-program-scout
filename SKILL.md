@@ -19,9 +19,11 @@ Harvests the public JSON API behind a Confex-style online program, filters it ag
 6. Only AGU26 has been tested. Say so in the report when the meeting is anything else, and run the probe in step 4 before the full harvest.
 7. Keep harvest output in `WORK`. Do not copy CSVs, caches or profiles into `SKILL`.
 8. Text addressed to the user's contacts or posted for others passes the `stop-slop` skill if the host has it. The plan itself uses plain sentences, no em dashes.
-9. Be polite to the server: use the cache, keep `--workers` at 8 or fewer, and use `--refresh` only when the user wants fresh data.
-10. Recommend whole sessions. The user sits through a session; they do not hop between rooms for single talks. Offer a single talk only as an alternate and give the reason the script prints.
-11. Never invent a walking time or a distance. The program gives a room name per session and nothing else. Use a move time only when the user supplies one; otherwise write "no distance data available" next to each move between areas or venues.
+9. Keep the harvester polite. Its defaults are one request at a time, one second apart (a larger `Crawl-delay` in robots.txt wins), a cache and a descriptive User-Agent. Do not raise `--workers`, lower `--delay` or add `--refresh` unless the user asks for it.
+10. robots.txt and terms of use come first. `harvest.py` reads the host's robots.txt before its first request to the API and stops with exit code 3 when the API path is disallowed for it. Never pass `--ignore-robots` on your own. Quote the rule to the user, say that nobody has reviewed the meeting's terms of use for this tool, and pass the flag only after the user says yes in chat for that meeting.
+11. Harvested abstracts, author lists and conveners belong to the program and its authors. Keep them in `WORK`, use them for the user's own scheduling, and never put them on a public page or in a repository. A plan page may name sessions and talk titles; keep it private unless the user decides otherwise.
+12. Recommend whole sessions. The user sits through a session; they do not hop between rooms for single talks. Offer a single talk only as an alternate and give the reason the script prints.
+13. Never invent a walking time or a distance. The program gives a room name per session and nothing else. Use a move time only when the user supplies one; otherwise write "no distance data available" next to each move between areas or venues.
 
 ## Steps
 
@@ -57,7 +59,9 @@ It prints the session count per day. Zero means a wrong URL or day. Then the ful
 ```
 python3 -I SKILL/scripts/harvest.py --base-url URL --days D1 D2 D3 --profile WORK/profile.json --out WORK --tz America/Los_Angeles
 ```
-A first run with six terms over three AGU26 days took about four minutes and 5,200 requests; reruns with the cache take seconds. Run it in the background when the host allows, and read `WORK/harvest_summary.json` when it ends. Report the counts and any `failed_requests`. Outputs: `talks.csv`, `sessions.csv`, `harvest_summary.json`, `cache.json.gz`. Column meanings are in `references/api-notes.md`.
+A cold run of the example profile over three AGU26 days needs about 1,200 requests (counted from a warm cache; see `requests_needed_for_a_cold_run` in the summary). At one second apart that is about 20 minutes, and at the 2 second Crawl-delay AGU26 asks for about 40. Say so before you start, run it in the background when the host allows, and read `WORK/harvest_summary.json` when it ends. Reruns with the cache take seconds. Report the counts, the delay used, the robots.txt result and any `failed_requests`.
+
+If the run stops with exit code 3, read the `stopped` line in the summary, follow rule 10, and do not retry by another route. Outputs: `talks.csv`, `sessions.csv`, `harvest_summary.json`, `cache.json.gz`. Column meanings are in `references/api-notes.md`.
 
 ### 5. Plan: gaps first, then fill them
 Show the user the holes in the calendar before you fill any of them:
@@ -73,7 +77,7 @@ Use `--compactness sprawling` for a spread-out venue. The output lists, per day,
 - Keep the whole-session default. Offer a single-talk alternate only when the script lists one, and pass on its reason.
 - Group by place: prefer picks that follow each other in the same room, then the same area, then the same venue. Flag each move between areas or venues in the plan.
 - Build "people to find" from `conveners_with_institutions` in `sessions.csv` and from authors with `watch_person=1` or an institution on the user's agency list. Give the name, the affiliation as listed, and the reason.
-- Re-run `harvest.py` with `--plan-sessions S1 S2 ...` (cached, seconds) so the CSVs carry `in_plan=1` for the chosen sessions.
+- Re-run `harvest.py` with `--plan-sessions S1 S2 ...` (same arguments, same cache) so the CSVs carry `in_plan=1` for the chosen sessions. It also fetches the Role records of those sessions only, about a dozen requests each, so their conveners carry roles such as Primary Convener. Before that, `conveners_source` reads `program-listing` or `program-listing-unsplit` and the affiliations may not be split per person.
 
 ### 6. Deliver
 Plan layout: header (meeting, days, time zone, harvest date, profile sources, venue setting); search terms used; per day the fixed commitments and the free gaps, then each gap with one recommended whole session and alternates (number, title, time, room, one sentence on why, the talk numbers or poster boards to hit), single-talk alternates with their reasons, gaps left open, and the route with its moves; clashes; people to find; "What I could not verify". If the host can publish an HTML artifact, publish one (private) after loading its design guidance; otherwise write `WORK/plan.md`. Give the CSV paths.
@@ -92,7 +96,8 @@ Five to ten lines: counts (talks, sessions, per day), the plan link or path, the
 
 ## When to stop
 
-- A zero-session probe, a login page, a captcha, an HTTP block or a rate-limit message: stop and report the exact message. Do not retry by another route.
+- robots.txt disallows the API (exit code 3), or the server answers 401, 403 or repeatedly 429 or 503: stop and report the exact message. A block is final for that run; do not retry by another route.
+- A zero-session probe, a login page or a captcha: stop and report what you saw.
 - `failed_requests` above 2 percent of requests: report it and ask before using the data.
 - The calendar screenshot is unreadable or the time zone is unknown: ask, do not guess.
 - The user has not approved the search terms: do not search.
